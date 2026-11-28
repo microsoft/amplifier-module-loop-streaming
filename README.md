@@ -179,6 +179,22 @@ can safely resume after the scoped host preparation has expired.
 
 ### Provider-count measured compaction
 
+A tool that is genuinely waiting for external work can call the optional
+`schedule_waiting_context_maintenance()` method. The method is active only
+inside the current response's tool batch and offers its captured provider count
+contract to Context's optional `schedule_waiting_compaction` scheduler. This includes
+active goals: waiting need not grow a large request until the whole goal ends.
+It is synchronous and never waits for the checkpoint or starts a foreground
+model request. Queued steering, cancellation, a changed provider route or a
+missing measured contract declines the offer. Context retains ownership of
+the pressure threshold, single in-flight checkpoint, canonical history,
+operation receipts, cancellation and guarded persistence. Already-paid waiting
+work can finish against its unchanged prefix while a new message is answered;
+history replacements invalidate publication without replaying that paid request.
+Explicit Stop still cancels the work. A task outliving its
+tool batch cannot use the expired offer. The ordinary non-counted answer path
+above is unchanged.
+
 When both sides advertise the optional measured contracts —
 `context.measured_request_view` and
 `request_budget:provider_count` — the loop lets Context compact against the
