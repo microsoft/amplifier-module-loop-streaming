@@ -51,6 +51,7 @@ from .media import (SettledToolResult, stage_result, settle_result, text_only_me
                     validate_prepared_media,
                     capability as media_capability, post_result as media_post_result)
 from .steering import SteeringQueue
+from .maintenance import tool_batch_maintenance, schedule_waiting_context_maintenance
 from .suspension import (ExecutionSuspended, ToolExecutionSuspended, NestedExecutionHeld, ResumingTool,
                          canonical_copy, fingerprint, validate as validate_continuation)
 
@@ -3629,6 +3630,19 @@ class StreamingOrchestrator:
         self._turn_header_persisted = True
         return content, True
 
+    def schedule_waiting_context_maintenance(self) -> bool:
+        """Offer a genuine tool wait to optional measured context maintenance.
+
+        This is inert outside the current response's tool batch. It starts no
+        model turn, changes no goal or job, and never waits for maintenance.
+        """
+        try:
+            return schedule_waiting_context_maintenance(self)
+        except Exception:
+            # A changed optional contract cannot turn a wait into a failed tool.
+            logger.warning("Could not offer waiting time to context maintenance")
+            return False
+
     async def _settle_tool_batch(self, tool_calls, context, tools, hooks, coordinator, iteration, settled=None):
         # Process tool calls in parallel (user guidance: assume parallel intent)
         # Execute tools concurrently, but add results to context sequentially for determinism
@@ -4508,6 +4522,42 @@ class StreamingOrchestrator:
                 self._select_provider(providers) is selected_provider
                 and self._provider_default_model(selected_provider) == resolved_model
             )
+
+        def schedule_measured_maintenance(*, waiting=False):
+            schedule = getattr(context, "schedule_waiting_compaction" if waiting
+                               else "schedule_settled_compaction", None)
+            if (not measured_compaction_capable or not callable(schedule)
+                    or getattr(context, "requires_measured_foreground", False) is not True
+                    or not self._steering_queue.is_empty
+                    or coordinator and coordinator.cancellation.is_cancelled
+                    or not same_selected_route()):
+                return False
+            # Keep this response's count contract even if the tool wait wakes
+            # before the optional checkpoint finishes. Context owns cancellation
+            # and checks the history, operation and provider identities at save.
+            settled_options = deepcopy(request_options)
+            settled_retain = tuple(retained_contents)
+
+            async def count_settled(view):
+                candidate = build_chat_request(view)
+                lifetime = _MediaRequestLifetime()
+                options = deepcopy(settled_options)
+                try:
+                    decision = await count_measured_request(
+                        candidate, view, request_options=options, lifetime=lifetime
+                    )
+                    return {"dispatch": candidate, "budget_decision": decision,
+                            "request_options": options}
+                finally:
+                    lifetime.close()
+
+            try:
+                return bool(schedule(provider=provider, count_view=count_settled,
+                                     retain_contents=settled_retain))
+            except Exception:
+                # Optional maintenance must not fail a tool or replay its work.
+                logger.warning("Could not schedule settled context compaction")
+                return False
 
         def require_pending_route():
             if (not same_selected_route()
@@ -6330,8 +6380,9 @@ class StreamingOrchestrator:
                 await context.add_message(assistant_msg)
 
                 await self._suspend_at_boundary("tools", iteration, context, coordinator, tool_calls)
-                if not await self._settle_tool_batch(tool_calls, context, tools, hooks, coordinator, iteration):
-                    return
+                with tool_batch_maintenance(self, lambda: schedule_measured_maintenance(waiting=True)):
+                    if not await self._settle_tool_batch(tool_calls, context, tools, hooks, coordinator, iteration):
+                        return
                 await self._suspend_at_boundary("provider", iteration, context, coordinator)
 
         # Add exactly one finalization call only when the bounded budget
@@ -6993,31 +7044,8 @@ class StreamingOrchestrator:
                 # Maintenance is optional. A completed answer must never be replayed.
                 logger.warning("Could not schedule settled context compaction")
 
-        schedule = getattr(context, "schedule_settled_compaction", None)
-        if (natural_completion and measured_compaction_capable and callable(schedule)
-                and getattr(context, "requires_measured_foreground", False) is True
-                and not (coordinator and (coordinator.cancellation.is_cancelled
-                                          or coordinator.session_state.get("goal")))):
-            # This callback outlives the foreground stream. Build a new request
-            # and release its private media associations as soon as it is counted.
-            async def count_settled(view):
-                candidate = build_chat_request(view)
-                lifetime = _MediaRequestLifetime()
-                options = deepcopy(request_options)
-                try:
-                    decision = await count_measured_request(
-                        candidate, view, request_options=options, lifetime=lifetime
-                    )
-                    return {"dispatch": candidate, "budget_decision": decision,
-                            "request_options": options}
-                finally:
-                    lifetime.close()
-
-            try:
-                schedule(provider=provider, count_view=count_settled, retain_contents=retained_contents)
-            except Exception:
-                # Optional maintenance cannot retroactively fail a settled turn.
-                logger.warning("Could not schedule settled context compaction")
+        if natural_completion and not (coordinator and coordinator.session_state.get("goal")):
+            schedule_measured_maintenance()
 
 
     async def _close_async_iterator(self, iterator: Any, *, description: str) -> None:
