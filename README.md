@@ -60,6 +60,15 @@ only the goal being cancelled.
 progress hooks run before an intermediate completion so a host can pause there;
 the final completion then remains marked `goal_final: true`.
 
+An automatic continuation labels evaluator feedback as diagnostic reference,
+alongside the existing objective and task identity. It is not a new human
+request or grant of permission. The raw evaluator reason remains unchanged in
+goal audit state and progress events; a suspended continuation retains the
+exact framed prompt. User/peer preemption and explicit Stop still take effect
+at the existing boundaries. Pending peer work alone does not park a goal:
+independent work may continue, while an actual dependency uses the host's
+existing wait/block and saved-return mechanisms.
+
 ### Durable completed-tool checkpoints
 
 A host may register a zero-argument `session.durable_checkpoint` capability on
