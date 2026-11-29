@@ -51,7 +51,10 @@ from .media import (SettledToolResult, stage_result, settle_result, text_only_me
                     validate_prepared_media,
                     capability as media_capability, post_result as media_post_result)
 from .steering import SteeringQueue
-from .maintenance import tool_batch_maintenance, schedule_waiting_context_maintenance
+from .maintenance import (
+    maintain_during_tool_wait, tool_batch_maintenance,
+    schedule_waiting_context_maintenance,
+)
 from .suspension import (ExecutionSuspended, ToolExecutionSuspended, NestedExecutionHeld, ResumingTool,
                          canonical_copy, fingerprint, validate as validate_continuation)
 
@@ -3696,6 +3699,7 @@ class StreamingOrchestrator:
 
         tool_tasks = [asyncio.ensure_future(dispatch(index, call))
                       for index, call in enumerate(tool_calls)]
+        maintenance_offer = asyncio.create_task(maintain_during_tool_wait(self, tool_tasks))
 
         try:
             tool_results = await asyncio.gather(*tool_tasks)
@@ -3797,6 +3801,11 @@ class StreamingOrchestrator:
             # execution must not leak into any future turn. (spec §5.2)
             self._steering_queue.clear()
             raise
+        finally:
+            # Retire only this batch's delayed offer. An admitted checkpoint is
+            # owned by Context, whose append/operation/Stop guards govern it.
+            maintenance_offer.cancel()
+            await asyncio.gather(maintenance_offer, return_exceptions=True)
 
         if any(isinstance(result, ToolExecutionSuspended) for result in tool_results):
             # All admitted siblings settled. Preserve successful results without

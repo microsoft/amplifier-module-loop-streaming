@@ -35,6 +35,7 @@ allow-direct-references = true
 dev = [
     "amplifier-core",
     "amplifier-module-context-simple @ git+https://github.com/microsoft/amplifier-module-context-simple@main",
+    "amplifier-module-context-managed @ git+https://github.com/microsoft/amplifier-bundle-context-managed@d13c2a24c17eac2226416254277958fadaa17591#subdirectory=modules/context-managed",
     "pytest>=9.0.3",
     "pytest-asyncio>=1.0.0",
     "Pillow>=10",

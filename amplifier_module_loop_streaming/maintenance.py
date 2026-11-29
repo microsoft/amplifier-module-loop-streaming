@@ -1,10 +1,22 @@
-"""A tool may offer quiet waiting time to the current request's context owner."""
+"""Offer quiet tool waiting time to the current request's context owner."""
 
+import asyncio
 from contextlib import contextmanager
 from contextvars import ContextVar
 
 
 _WAITING_MAINTENANCE = ContextVar("streaming_waiting_context_maintenance", default=None)
+TOOL_WAIT_MAINTENANCE_DELAY_SECONDS = 1.0
+
+
+async def maintain_during_tool_wait(owner, tasks):
+    # Most tools settle quickly. A longer direct command offers the same quiet
+    # interval as live_job.wait, even when an active goal never ends its turn.
+    # This task only offers maintenance; the original dispatches retain their
+    # completion owners and are never cancelled, restarted or replayed here.
+    await asyncio.sleep(TOOL_WAIT_MAINTENANCE_DELAY_SECONDS)
+    if any(not task.done() for task in tasks):
+        owner.schedule_waiting_context_maintenance()
 
 
 @contextmanager
