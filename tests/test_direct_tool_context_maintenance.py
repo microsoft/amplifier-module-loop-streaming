@@ -167,15 +167,30 @@ async def test_direct_goal_compacts_and_preserves_queued_input_and_original_tool
 
 
 @pytest.mark.asyncio
-async def test_fast_direct_tool_has_no_delayed_offer_after_batch_finishes(direct_goal, monkeypatch):
+async def test_fast_direct_goal_compacts_between_batches_without_delaying_input(direct_goal, monkeypatch):
     s = direct_goal
-    monkeypatch.setattr(maintenance, "TOOL_WAIT_MAINTENANCE_DELAY_SECONDS", .05)
-    await asyncio.wait_for(s.provider.requests.get(), 2)
+    # No command waits long enough for the delayed long-tool offer. Only the
+    # settled-batch boundary can make progress on this pressured active goal.
+    monkeypatch.setattr(maintenance, "TOOL_WAIT_MAINTENANCE_DELAY_SECONDS", 60)
+    initial = await asyncio.wait_for(s.provider.requests.get(), 2)
     s.tool.release.set()
-    await s.provider.reply([ToolCall(id="fast-call", name="direct", arguments={})])
-    await asyncio.wait_for(s.provider.requests.get(), 2)
+    s.provider.summary_release.set()
+    sizes = []
+    for index in range(5):
+        if index == 1:
+            s.loop.steer("NEW INPUT BETWEEN FAST COMMANDS")
+        await s.provider.reply([ToolCall(id=f"fast-{index}", name="direct", arguments={})])
+        current = await asyncio.wait_for(s.provider.requests.get(), 2)
+        sizes.append(s.provider.request_budget(current)["estimated_input_tokens"])
+        if index >= 1:
+            assert str(current.messages).count("NEW INPUT BETWEEN FAST COMMANDS") == 1
+        assert "ORIGINAL DIRECT COMMAND FINISHED" in str(current.messages)
+    assert min(sizes) < s.provider.request_budget(initial)["estimated_input_tokens"] / 2
+    assert s.provider.summaries == 1 and s.tool.calls == 5
+    for index in range(5):
+        assert len([r for r in s.context.messages if r.get("tool_call_id") == f"fast-{index}"]) == 1
+    assert s.context.messages[:len(s.original)] == s.original
     await s.provider.reply()
     await asyncio.wait_for(s.task, 2)
-    await asyncio.sleep(.06)
-    assert s.tool.calls == 1 and s.provider.summaries == 0
     assert not s.loop.schedule_waiting_context_maintenance()
+    assert s.coordinator.session_state["goal"] and not s.tool.cancelled

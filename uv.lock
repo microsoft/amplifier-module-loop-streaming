@@ -17,7 +17,7 @@ dependencies = [
 [[package]]
 name = "amplifier-module-context-managed"
 version = "0.1.0"
-source = { git = "https://github.com/microsoft/amplifier-bundle-context-managed?subdirectory=modules%2Fcontext-managed&rev=d13c2a24c17eac2226416254277958fadaa17591#d13c2a24c17eac2226416254277958fadaa17591" }
+source = { git = "https://github.com/microsoft/amplifier-bundle-context-managed?subdirectory=modules%2Fcontext-managed&rev=2ebbf9480db720b9b0cce492b0b59cf5b6dfdff0#2ebbf9480db720b9b0cce492b0b59cf5b6dfdff0" }
 dependencies = [
     { name = "amplifier-module-context-simple" },
 ]
@@ -47,7 +47,7 @@ dev = [
 [package.metadata.requires-dev]
 dev = [
     { name = "amplifier-core", git = "https://github.com/microsoft/amplifier-core?branch=main" },
-    { name = "amplifier-module-context-managed", git = "https://github.com/microsoft/amplifier-bundle-context-managed?subdirectory=modules%2Fcontext-managed&rev=d13c2a24c17eac2226416254277958fadaa17591" },
+    { name = "amplifier-module-context-managed", git = "https://github.com/microsoft/amplifier-bundle-context-managed?subdirectory=modules%2Fcontext-managed&rev=2ebbf9480db720b9b0cce492b0b59cf5b6dfdff0" },
     { name = "amplifier-module-context-simple", git = "https://github.com/microsoft/amplifier-module-context-simple?rev=main" },
     { name = "pillow", specifier = ">=10" },
     { name = "pytest", specifier = ">=9.0.3" },

@@ -6392,6 +6392,12 @@ class StreamingOrchestrator:
                 with tool_batch_maintenance(self, lambda: schedule_measured_maintenance(waiting=True)):
                     if not await self._settle_tool_batch(tool_calls, context, tools, hooks, coordinator, iteration):
                         return
+                    # Fast direct tools may never offer a quiet wait. Their
+                    # settled batch is also a legal snapshot boundary. Context
+                    # owns preparation and its one paid summary concurrently
+                    # with later append-compatible requests, without delaying
+                    # steering or repeating any completed tool.
+                    schedule_measured_maintenance(waiting=True)
                 await self._suspend_at_boundary("provider", iteration, context, coordinator)
 
         # Add exactly one finalization call only when the bounded budget
