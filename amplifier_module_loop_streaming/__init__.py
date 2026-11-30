@@ -4052,7 +4052,7 @@ class StreamingOrchestrator:
         ):
             if retaining_getter is not None:
                 kwargs: dict[str, Any] = {
-                    "provider": provider,
+                    "provider": selected_provider,
                     "retain_contents": retain_contents,
                 }
                 if token_budget is not None:
@@ -4060,7 +4060,7 @@ class StreamingOrchestrator:
                 if hard_fit and retention_accepts_hard_fit():
                     kwargs["hard_fit"] = True
                 return await retaining_getter(**kwargs)
-            kwargs = {"provider": provider}
+            kwargs = {"provider": selected_provider}
             if token_budget is not None:
                 kwargs["token_budget"] = token_budget
             try:
@@ -4125,6 +4125,10 @@ class StreamingOrchestrator:
             yield ("Error: No providers available", 0)
             return
 
+        # Context binds checkpoints and pending work to this selected object.
+        # The later refit wrapper owns foreground dispatch, not that identity.
+        selected_provider = provider
+
         # Host wrappers can select a request-specific view of a mounted provider.
         # Keep that view for execution, but report the exact mounted alias so
         # provider-request hooks resolve the same provider before building tools.
@@ -4146,7 +4150,7 @@ class StreamingOrchestrator:
                 begin = get_capability("context.begin_settled_foreground")
                 suspension = get_capability("execution.suspension")
                 if callable(begin) and not (suspension and suspension.requested()):
-                    pending_view = begin(provider=provider)
+                    pending_view = begin(provider=selected_provider)
             if pending_view is None and callable(wait_for_checkpoint):
                 await wait_for_checkpoint()
 
@@ -4166,7 +4170,6 @@ class StreamingOrchestrator:
         # call and never via a vendor-specific attribute. See
         # `_provider_default_model`; None there means "the provider could
         # not tell us", not a guess.
-        selected_provider = provider  # The per-request refit wrapper expires with this turn.
         resolved_model = self._provider_default_model(provider)
         await hooks.emit(
             PROVIDER_RESOLVE,
@@ -4588,7 +4591,7 @@ class StreamingOrchestrator:
                     lifetime.close()
 
             try:
-                return bool(schedule(provider=provider, count_view=count_settled,
+                return bool(schedule(provider=selected_provider, count_view=count_settled,
                                      retain_contents=settled_retain))
             except Exception:
                 # Optional maintenance must not fail a tool or replay its work.
@@ -4788,7 +4791,7 @@ class StreamingOrchestrator:
             request_options: Mapping[str, Any] | None,
         ) -> dict[str, Any]:
             kwargs = {
-                "provider": provider,
+                "provider": selected_provider,
                 "retain_contents": retain_contents,
                 "count_view": count_view,
             }
@@ -4990,7 +4993,7 @@ class StreamingOrchestrator:
                 # Do not offer the cap-only output ladder as semantic repair.
                 if use_measured_repair:
                     result = await measured_view_getter(
-                        provider=provider,
+                        provider=selected_provider,
                         retain_contents=list(retain_contents),
                         count_view=count_repair,
                         reason="provider_overflow",
