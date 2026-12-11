@@ -127,11 +127,11 @@ smaller, retention-aware context views; required reminders and request-only
 injections are replayed without running hooks or draining pending state again.
 If that view still cannot fit, the loop raises locally and makes no SDK request.
 Providers without the capability retain the existing request and dispatch
-behavior.
+behavior only when Context does not require foreground measurement.
 
 If a provider exposes `request_budget` but returns literal `None` on the
-initial preflight, the loop treats that request as unavailable and uses the
-same normal dispatch path. Once a concrete budget has required a rebuild or
+initial optional preflight, the loop treats that request as unavailable and uses
+the same normal dispatch path. Once a concrete budget has required a rebuild or
 output-reserve probe, `None` (or a removed capability) is a local
 capability-loss error: it never counts as a fit or permits an unchecked SDK
 request.
@@ -158,7 +158,7 @@ separately report their own provider-specific reasons. These reports are
 diagnostic only: the compatibility fallback and the fail-closed capability-loss
 error both keep their existing behavior, a malformed advertised budget stays an
 error rather than becoming a fallback, and a provider that never advertised
-`request_budget` keeps its historical silent path.
+`request_budget` keeps its historical silent path only for optional callers.
 
 ### Starting maintenance after an ordinary answer
 
@@ -209,9 +209,22 @@ When both sides advertise the optional measured contracts —
 `request_budget:provider_count` — the loop lets Context compact against the
 provider's native input count. Context returns the exact `ChatRequest` it
 counted, and the loop sends that same object after committing the selected
-retention transaction. This path is additive: contexts and providers without
-both capabilities keep the legacy request-budget preflight and estimate-based
-retention behavior.
+retention transaction. This path is additive for optional callers: contexts and
+providers without both capabilities keep the legacy request-budget preflight and
+estimate-based retention behavior.
+
+When Context declares `requires_measured_foreground is True`, that policy takes
+precedence over provider advertisement. The loop requires the measured Context
+view and obtains a valid native input count even when the selected provider or
+route does not advertise counting. Missing counters, unavailable or estimate-only
+decisions, and malformed measurements fail before generation; they do not permit
+the optional initial fallback. The final selected attempt must still contain a
+usable measurement. Provider/model discovery is not itself an admission decision.
+Prepared plain-text continuations are recounted under the same policy without
+replaying hooks or tools; optional plain-text continuations keep their existing
+behavior. A local pretransport refit cannot replace a required native count with
+an estimate-only decision. Finalization measurement failures remain errors, while
+preserving the already-settled tool history.
 
 If the measured Context getter explicitly accepts `fit_output`, the loop also
 offers its lossless output-reserve ladder after Context exhausts its eight legal
@@ -284,8 +297,9 @@ input count. Context may receive `None` or estimate-only intermediate pressure
 readings so it can compact an opaque prefix; only the final selected attempt
 authorizes a retry. Missing, `None`, estimate-only, malformed, unchanged, non-reducing,
 over-budget, cancelled, and second-overflow paths make no further foreground
-send. Initial `None` preflight still permits the first request; it never permits
-an unproven retry. A selected measured transaction commits at the retry dispatch
+send. Optional initial `None` preflight still permits the first request; it never
+permits an unproven retry or overrides mandatory foreground measurement.
+A selected measured transaction commits at the retry dispatch
 boundary after rate spacing; refusal or cancellation rolls an open transaction back.
 Counted request and decision snapshots are checked again across the commit
 await, with a veto while the transaction is still open.
