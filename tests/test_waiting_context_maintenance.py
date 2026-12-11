@@ -89,6 +89,17 @@ async def test_only_current_measured_tool_wait_can_start_maintenance(case):
     task = asyncio.create_task(loop._execute_one_turn(
         "Keep the original task", context, providers, {"mock_tool": Wait()}, hooks, coordinator))
     try:
+        if case == "uncounted":
+            from amplifier_module_loop_streaming import RequestMeasurementUnavailable
+            # Mandatory foreground measurement refuses before the tool can
+            # enter its wait. Do not wait for an event that must never occur.
+            with pytest.raises(RequestMeasurementUnavailable):
+                await asyncio.wait_for(task, 2)
+            assert provider.call_count == 0
+            assert not entered.is_set()
+            assert attempts == plans == counted == []
+            assert not loop.schedule_waiting_context_maintenance()
+            return
         await asyncio.wait_for(entered.wait(), 2)
         admitted = case in {"active_goal", "no_goal"}
         assert attempts == [admitted]

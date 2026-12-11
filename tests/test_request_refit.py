@@ -113,3 +113,44 @@ async def test_cancellation_during_refit_propagates_without_transport(streaming)
     with pytest.raises(asyncio.CancelledError):
         await run(provider)
     assert len(provider.requests) == 1 and len(provider.refits) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('streaming', [False, True])
+@pytest.mark.parametrize('required', [False, True])
+@pytest.mark.parametrize('refit_measured', [False, True])
+async def test_required_measurement_survives_pretransport_refit(streaming, required, refit_measured):
+    from tests.test_measured_compaction_runtime import _CountTolerantContext, _measured_coordinator
+
+    class CountedProvider(StreamProvider if streaming else Provider):
+        def get_info(self):
+            return ProviderInfo(id='fixture', display_name='Fixture',
+                                capabilities=['request_budget:provider_count'],
+                                defaults={'model': 'fixture'})
+
+        def request_budget(self, request, *, context_estimate, request_options=None):
+            return {**super().request_budget(request, context_estimate=context_estimate),
+                    'measurement': {'kind': 'provider_count', 'source': 'fixture.count', 'input_tokens': 1}}
+
+        async def refit_request(self, request, **kwargs):
+            decision = await super().refit_request(request, **kwargs)
+            if not refit_measured:
+                decision.pop('measurement')
+            return decision
+
+    context = _CountTolerantContext()
+    context.requires_measured_foreground = required
+    provider, hooks = CountedProvider(), ScriptedHooks({})
+    operation = StreamingOrchestrator({'min_delay_between_calls_ms': 0}).execute(
+        'work', context, {'main': provider}, {}, hooks, _measured_coordinator(context))
+    if required and not refit_measured:
+        with pytest.raises(LocalRefusal) as caught:
+            await operation
+        assert caught.value is provider.error
+        assert len(provider.requests) == 1
+        assert not any(name == 'orchestrator:request_refit' for name, _ in hooks.emitted)
+    else:
+        assert await operation == 'refitted'
+        assert len(provider.requests) == 2
+        assert provider.requests[0] is provider.requests[1] is provider.budgets[-1]
+    assert len(provider.refits) == 1

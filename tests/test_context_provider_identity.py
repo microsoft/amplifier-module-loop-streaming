@@ -47,7 +47,8 @@ async def test_context_getters_keep_owner_while_dispatch_refits_once(streaming, 
 
 
 @pytest.mark.asyncio
-async def test_real_context_generated_checkpoint_receives_selected_owner():
+@pytest.mark.parametrize("entry", ["request_getter", "counted_after_turn"])
+async def test_real_context_generated_checkpoint_receives_selected_owner(entry):
     session = AmplifierSession({"session": {"orchestrator": {"module": "loop-streaming"},
                                 "context": {"module": "context-managed"}}})
     coordinator = session.coordinator
@@ -61,9 +62,27 @@ async def test_real_context_generated_checkpoint_receives_selected_owner():
 
         def __init__(self):
             self.requests = []
+            self.counted = []
 
         def get_info(self):
             return ProviderInfo(id=self.name, display_name="Fixture", defaults={"model": self.default_model})
+
+        def request_budget(
+            self, request, *, context_estimate, request_options=None, require_measurement=False
+        ):
+            # Synthetic request-sensitive counting, not a production tokenizer.
+            # The allowance also fits the summary's independent output reserve;
+            # Context's 6000-token policy still drives real summary pressure.
+            count = max(1, (len(request.model_dump_json(exclude_none=True)) + 3) // 4)
+            self.counted.append((request, count))
+            return {
+                "estimated_input_tokens": count,
+                "input_limit_tokens": 32768,
+                "context_token_budget": 32768,
+                "measurement": {"kind": "provider_count",
+                                "source": "fixture.synthetic_request_characters",
+                                "input_tokens": count},
+            }
 
         async def refit_request(self, *args, **kwargs):
             raise AssertionError("No local refusal occurred")
@@ -98,17 +117,35 @@ async def test_real_context_generated_checkpoint_receives_selected_owner():
                                    lambda owner, record: generated.append((owner, record)))
     coordinator.register_capability("context.summary_journal", open_journal)
     try:
-        await StreamingOrchestrator({"min_delay_between_calls_ms": 0}).execute(
-            "Continue with the saved evidence", context, {"fixture": provider}, {}, coordinator.hooks, coordinator)
+        if entry == "request_getter":
+            # The uncounted rebuild owns the journal-opener contract. Exercise
+            # the real getter separately, never by bypassing strict Loop policy.
+            view = await context.get_messages_for_request(provider=provider)
+        else:
+            await StreamingOrchestrator({"min_delay_between_calls_ms": 0}).execute(
+                "Continue with the saved evidence", context, {"fixture": provider}, {}, coordinator.hooks, coordinator)
+            # Counted after-turn maintenance intentionally does not open that
+            # journal. Join its task before checking the generated checkpoint.
+            maintenance = context._maintenance_task
+            if maintenance is not None:
+                await maintenance
         assert len(generated) == 1
         owner, record = generated[0]
         assert owner is provider
         assert record["identity"] == identity and record["summary"]["text"]
-        assert journals and all(row["provider"] is provider and row["summarizer"] is provider
-                                for row in journals)
+        if entry == "request_getter":
+            assert journals and all(row["provider"] is provider and row["summarizer"] is provider
+                                    for row in journals)
+            assert provider.requests  # Actual summary, not a synthetic callback.
+            assert record["summary"]["text"] in str(view)
+        else:
+            assert journals == []
+            assert len(provider.requests) > 1  # Summary plus foreground response.
+            assert any(request is provider.requests[0] for request, _ in provider.counted)
         assert saved and context.export_checkpoint(identity)["summary"] == record["summary"]
         assert (await context.get_messages())[:len(original)] == original
-        assert len(provider.requests) > 1  # Actual summary calls plus the foreground response.
+        assert provider.counted
+        assert any(count > 6000 for _, count in provider.counted)
     finally:
         await session.cleanup()
 

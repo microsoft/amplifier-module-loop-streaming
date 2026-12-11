@@ -4134,16 +4134,25 @@ class StreamingOrchestrator:
         # provider-request hooks resolve the same provider before building tools.
         provider_name = self._provider_name(provider, providers)
         budget_capable = callable(getattr(provider, "request_budget", None))
+        measurement_required = getattr(context, "requires_measured_foreground", False) is True
+        if measurement_required and measured_view_getter is None:
+            raise RequestMeasurementUnavailable("Context measured request view is unavailable")
         measured_compaction_capable = (
             measured_view_getter is not None
-            and budget_capable
-            and provider_advertises("request_budget:provider_count")
+            and (
+                measurement_required
+                or (budget_capable and provider_advertises("request_budget:provider_count"))
+            )
         )
+        # Advertisement selects the optional optimization, not Context's policy.
+        # Required counting must reach count_measured_request even if the
+        # selected route omits its advertisement or has lost the counter.
 
         # Allow already-dispatched maintenance to save before the first history
         # write of a new turn, including any persistent turn-start reminders.
         pending_view = None
-        if continuation is None and not budget_capable and callable(get_capability):
+        if (continuation is None and not budget_capable and not measurement_required
+                and callable(get_capability)):
             wait_for_checkpoint = get_capability("context.wait_for_settled_checkpoint")
             if (callable(wait_for_checkpoint) and not callable(getattr(provider, "stream", None))
                     and callable(getattr(provider, "prepared_foreground", None))):
@@ -4480,15 +4489,17 @@ class StreamingOrchestrator:
             if not isinstance(attempt, dict):
                 raise TypeError("context.measured_request_view returned an invalid final attempt")
             decision = attempt.get("budget_decision")
-            if decision is None:
-                return None
-            return validate_measured_budget_decision(
-                decision, require_hard_fit=True
-            )
+            count = (validate_measured_budget_decision(decision, require_hard_fit=True)
+                     if decision is not None else None)
+            if measurement_required and count is None:
+                raise RequestMeasurementUnavailable("No usable final provider input count was returned")
+            return count
 
         async def revalidate_prepared_media_budget(request, request_options, original_output_cap):
             # Saved refs/options are portable; private count associations aren't.
-            if not any(
+            # Strict plain-text continuations also need a fresh count, not a
+            # saved allowance or the optional-era no-counter dispatch path.
+            if not measurement_required and not any(
                 (message.metadata or {}).get("experimental.media.v1", {}).get("refs")
                 for message in request.messages
                 if isinstance((message.metadata or {}).get("experimental.media.v1"), dict)
@@ -5208,6 +5219,8 @@ class StreamingOrchestrator:
                 if decision is None:
                     return False
                 count = validate_measured_budget_decision(decision, require_hard_fit=True)
+                if measurement_required and count is None:
+                    return False  # Preserve the original refusal; no unmeasured retry.
                 cap = decision.get('max_output_tokens')
                 if cap is not None and request.max_output_tokens is not None and request.max_output_tokens > cap:
                     return False  # Never mutate output options after measuring.
@@ -7029,6 +7042,11 @@ class StreamingOrchestrator:
             except asyncio.CancelledError:
                 await close_finalization_tool_turn(
                     "The previous operation was cancelled. Results from completed tools have been preserved."
+                )
+                raise
+            except RequestMeasurementUnavailable:
+                await close_finalization_tool_turn(
+                    "The final response could not be generated because input measurement is unavailable."
                 )
                 raise
             except ContextLengthError:
