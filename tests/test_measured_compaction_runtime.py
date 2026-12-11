@@ -918,14 +918,239 @@ async def test_measured_finalization_reports_its_absent_count_once_per_call() ->
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider_type", [_NoDecisionProvider, _NoMeasurementProvider])
-async def test_strict_foreground_keeps_unmeasured_requests_out_of_dispatch(provider_type):
+@pytest.mark.parametrize("advertised", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_strict_foreground_keeps_unmeasured_requests_out_of_dispatch(
+    provider_type, advertised, stream
+):
     from amplifier_module_loop_streaming import RequestMeasurementUnavailable
 
     context = _CountTolerantContext()
     context.requires_measured_foreground = True
     provider = provider_type()
+    if not advertised:
+        provider.get_info = lambda: SimpleNamespace(capabilities=[])
+    _record_transport(provider, stream)
     with pytest.raises(RequestMeasurementUnavailable):
         await StreamingOrchestrator({}).execute(
             "current request", context, {"main": provider}, {}, ScriptedHooks({}),
             _measured_coordinator(context))
     assert not provider.requests
+    assert provider.complete_calls == 0
+    assert context.legacy_calls == context.request_calls == []
+    assert not any(tx.committed for tx in context.transactions)
+
+
+def _record_transport(provider, stream):
+    if stream:
+        async def stream_method(request, *, tools):
+            provider.requests.append(request)
+            yield {"content": "ok"}
+
+        provider.stream = stream_method
+
+
+class _PolicyProvider(_MeasuredProvider):
+    def __init__(self, decision, *, advertised=False):
+        super().__init__()
+        self.decision = decision
+        self.advertised = advertised
+        self.required_calls = []
+
+    def get_info(self):
+        return SimpleNamespace(
+            capabilities=["request_budget:provider_count"] if self.advertised else []
+        )
+
+    def request_budget(
+        self, request, *, context_estimate, request_options=None, require_measurement=False
+    ):
+        self.budget_calls.append(request)
+        self.required_calls.append(require_measurement)
+        if isinstance(self.decision, BaseException):
+            raise self.decision
+        return self.decision
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("advertisement", ["present", "absent", "no_get_info"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("count", [0, 5])
+async def test_strict_foreground_counts_independently_of_advertisement(
+    advertisement, stream, count
+):
+    context = _CountTolerantContext()
+    context.requires_measured_foreground = True
+    provider = _PolicyProvider(_provider_count(count), advertised=advertisement == "present")
+    if advertisement == "no_get_info":
+        provider.get_info = None
+    _record_transport(provider, stream)
+
+    result = await StreamingOrchestrator({}).execute(
+        "current request", context, {"main": provider}, {}, ScriptedHooks({}),
+        _measured_coordinator(context))
+
+    assert result == "ok"
+    assert provider.required_calls == [True]
+    assert len(context.measured_calls) == 1
+    assert context.legacy_calls == context.request_calls == []
+    assert len(provider.requests) == len(provider.budget_calls) == 1
+    assert provider.requests[0] is provider.budget_calls[0]
+    assert provider.complete_calls == (0 if stream else 1)
+    assert [tx.committed for tx in context.transactions] == [1]
+    assert [tx.rolled_back for tx in context.transactions] == [0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["getter", "noncallable_getter", "counter"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_strict_foreground_requires_measured_contract(missing, stream):
+    from amplifier_module_loop_streaming import RequestMeasurementUnavailable
+
+    context = _CountTolerantContext()
+    context.requires_measured_foreground = True
+    provider = _PolicyProvider(_provider_count(), advertised=True)
+    _record_transport(provider, stream)
+    if missing == "counter":
+        provider.request_budget = None
+        coordinator = _measured_coordinator(context)
+    else:
+        coordinator = MockCoordinator()
+        if missing == "noncallable_getter":
+            coordinator.register_capability("context.measured_request_view", {})
+
+    with pytest.raises(RequestMeasurementUnavailable):
+        await StreamingOrchestrator({}).execute(
+            "current request", context, {"main": provider}, {}, ScriptedHooks({}), coordinator)
+
+    assert provider.requests == []
+    assert provider.complete_calls == 0
+    assert context.legacy_calls == context.request_calls == []
+    assert not any(tx.committed for tx in context.transactions)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field,value", [
+    ("input_tokens", True), ("input_tokens", -1), ("input_tokens", "5"),
+    ("input_tokens", 10), ("kind", "estimate"), ("source", ""),
+])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_strict_foreground_rejects_invalid_count_without_advertisement(field, value, stream):
+    from amplifier_module_loop_streaming import RequestMeasurementUnavailable
+
+    context = _CountTolerantContext()
+    context.requires_measured_foreground = True
+    decision = _provider_count()
+    decision["measurement"][field] = value
+    provider = _PolicyProvider(decision)
+    _record_transport(provider, stream)
+
+    with pytest.raises(RequestMeasurementUnavailable):
+        await StreamingOrchestrator({}).execute(
+            "current request", context, {"main": provider}, {}, ScriptedHooks({}),
+            _measured_coordinator(context))
+
+    assert provider.requests == []
+    assert provider.required_calls == [True]
+    assert context.legacy_calls == context.request_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [TimeoutError, asyncio.CancelledError])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_strict_foreground_propagates_counter_failure_without_dispatch(error_type, stream):
+    context = _CountTolerantContext()
+    context.requires_measured_foreground = True
+    error = error_type("count failed")
+    provider = _PolicyProvider(error)
+    _record_transport(provider, stream)
+
+    with pytest.raises(error_type) as raised:
+        await StreamingOrchestrator({}).execute(
+            "current request", context, {"main": provider}, {}, ScriptedHooks({}),
+            _measured_coordinator(context))
+
+    assert raised.value is error
+    assert provider.requests == []
+    assert provider.required_calls == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_optional_foreground_preserves_unadvertised_none_fallback(stream):
+    context = _CountTolerantContext()
+    context.requires_measured_foreground = False
+    provider = _PolicyProvider(None)
+    _record_transport(provider, stream)
+    hooks = ScriptedHooks({})
+
+    assert await StreamingOrchestrator({}).execute(
+        "current request", context, {"main": provider}, {}, hooks,
+        _measured_coordinator(context)) == "ok"
+
+    assert len(provider.requests) == 1
+    assert context.measured_calls == []
+    assert context.legacy_calls == [None]
+    assert provider.required_calls == [False]
+    assert _budget_payloads(hooks) == [
+        {"result": "unavailable", "mode": "initial_fallback", "reason": "no_decision", "attempt": 0}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_strict_foreground_refuses_context_dropping_final_measurement(stream):
+    from amplifier_module_loop_streaming import RequestMeasurementUnavailable
+
+    class DropsFinalMeasurement(_CountTolerantContext):
+        async def get_measured_request_view(self, **kwargs):
+            result = await super().get_measured_request_view(**kwargs)
+            result["final_attempt"]["budget_decision"] = None
+            return result
+
+    context = DropsFinalMeasurement()
+    context.requires_measured_foreground = True
+    provider = _PolicyProvider(_provider_count())
+    _record_transport(provider, stream)
+
+    with pytest.raises(RequestMeasurementUnavailable):
+        await StreamingOrchestrator({}).execute(
+            "current request", context, {"main": provider}, {}, ScriptedHooks({}),
+            _measured_coordinator(context))
+
+    assert provider.requests == []
+    assert [tx.committed for tx in context.transactions] == [0]
+    assert [tx.rolled_back for tx in context.transactions] == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finalization", [False, True])
+async def test_strict_foreground_counter_loss_after_tool_blocks_next_dispatch(finalization):
+    from amplifier_module_loop_streaming import RequestMeasurementUnavailable
+
+    class LosesCountAfterTool(NRoundToolProvider):
+        def __init__(self):
+            super().__init__(n_tool_rounds=1)
+            self.budget_calls = []
+
+        def get_info(self):
+            return SimpleNamespace(capabilities=[])
+
+        def request_budget(self, request, *, context_estimate, require_measurement=False):
+            assert require_measurement
+            self.budget_calls.append(request)
+            return _provider_count() if len(self.budget_calls) == 1 else None
+
+    context = _CountTolerantContext()
+    context.requires_measured_foreground = True
+    provider = LosesCountAfterTool()
+    with pytest.raises(RequestMeasurementUnavailable):
+        await StreamingOrchestrator({"max_iterations": 1 if finalization else 3}).execute(
+            "current request", context, {"main": provider}, {"mock_tool": OneShotTool()},
+            ScriptedHooks({}), _measured_coordinator(context))
+
+    assert provider.call_count == 1
+    assert len(provider.budget_calls) == 2
+    assert provider.requests[0] is provider.budget_calls[0]
+    assert any(message["role"] == "tool" for message in context._messages)
+    assert context.legacy_calls == context.request_calls == []

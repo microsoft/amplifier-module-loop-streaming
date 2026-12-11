@@ -408,3 +408,96 @@ async def test_parent_and_child_resume_owned_continuations_without_replaying_sib
     assert child_tool.completed == [0]
     assert provider.calls == child_provider.calls == 2
     assert [identity for identity, _ in _receipts(restored_parent)] == ["call-0", "call-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase,stream", [
+    ("prepared_request", False), ("prepared_request", True), ("prepared_finalization", False),
+])
+@pytest.mark.parametrize("required", [False, True])
+@pytest.mark.parametrize("resumed_count", ["valid", "missing", "none", "estimate"])
+async def test_prepared_plaintext_preserves_required_measurement(
+    tmp_path, phase, stream, required, resumed_count
+):
+    from types import SimpleNamespace
+    from amplifier_module_loop_streaming import RequestMeasurementUnavailable
+    from tests.test_measured_compaction_runtime import _CountTolerantContext, _provider_count
+    from tests.test_ephemeral_cache_persist_mode import NRoundToolProvider, OneShotTool
+
+    class CountedProvider(NRoundToolProvider):
+        def __init__(self):
+            super().__init__(n_tool_rounds=1 if phase == "prepared_finalization" else 0)
+            self.budget_calls = []
+            self.decision = _provider_count()
+
+        def get_info(self):
+            return SimpleNamespace(capabilities=["request_budget:provider_count"])
+
+        def request_budget(self, request, *, context_estimate, request_options=None):
+            self.budget_calls.append(request)
+            return self.decision
+
+    context = _CountTolerantContext()
+    context.requires_measured_foreground = required
+    coordinator = MockCoordinator()
+    coordinator.register_capability("context.measured_request_view", context.get_measured_request_view)
+    owner = Owner(tmp_path / "strict-checkpoint.json", context)
+    coordinator.register_capability("execution.suspension", owner)
+    coordinator.register_capability("execution.resume", owner.claim)
+    provider, hooks = CountedProvider(), ScriptedHooks({})
+    if stream:
+        async def streaming(request, *, tools):
+            provider.call_count += 1
+            provider.requests.append(request)
+            yield {"content": "resumed"}
+        provider.stream = streaming
+    config = {"max_iterations": 1, "min_delay_between_calls_ms": 0}
+    loop = StreamingOrchestrator(config)
+    delays = 0
+
+    async def pause_before_send(*args):
+        nonlocal delays
+        delays += 1
+        if delays == (2 if phase == "prepared_finalization" else 1):
+            owner.hold = True
+
+    loop._apply_rate_limit_delay = pause_before_send
+    tools = {"mock_tool": OneShotTool()}
+    with pytest.raises(ExecutionSuspended) as suspended:
+        await loop.execute("work", context, {"main": provider}, tools, hooks, coordinator)
+    frame = suspended.value.continuation
+    assert frame["phase"] == phase
+    calls_before, counts_before = len(provider.requests), len(provider.budget_calls)
+    assert calls_before == (1 if phase == "prepared_finalization" else 0)
+    hooks_before = sum(name == "provider:request" for name, _ in hooks.emitted)
+    messages_before = list(context._messages)
+    if resumed_count == "missing":
+        provider.request_budget = None
+    elif resumed_count == "none":
+        provider.decision = None
+    elif resumed_count == "estimate":
+        provider.decision = {k: v for k, v in _provider_count().items() if k != "measurement"}
+    owner.hold = False
+    resume = StreamingOrchestrator(config).resume(
+        frame, context, {"main": provider}, tools, hooks, coordinator)
+    if required and resumed_count != "valid":
+        with pytest.raises(RequestMeasurementUnavailable):
+            await resume
+        assert len(provider.requests) == calls_before
+        assert context._messages[:len(messages_before)] == messages_before
+        if phase == "prepared_finalization":
+            assert context._messages[-1] == {
+                "role": "assistant",
+                "content": "The final response could not be generated because input measurement is unavailable.",
+            }
+        else:
+            assert context._messages == messages_before
+    else:
+        await resume
+        assert len(provider.requests) == calls_before + 1
+        if required:
+            assert len(provider.budget_calls) == counts_before + 1
+            assert provider.requests[-1] is provider.budget_calls[-1]
+        else:
+            assert len(provider.budget_calls) == counts_before
+    assert sum(name == "provider:request" for name, _ in hooks.emitted) == hooks_before
