@@ -47,7 +47,8 @@ async def test_context_getters_keep_owner_while_dispatch_refits_once(streaming, 
 
 
 @pytest.mark.asyncio
-async def test_real_context_generated_checkpoint_receives_selected_owner():
+@pytest.mark.parametrize("entry", ["request_getter", "counted_after_turn"])
+async def test_real_context_generated_checkpoint_receives_selected_owner(entry):
     session = AmplifierSession({"session": {"orchestrator": {"module": "loop-streaming"},
                                 "context": {"module": "context-managed"}}})
     coordinator = session.coordinator
@@ -116,25 +117,35 @@ async def test_real_context_generated_checkpoint_receives_selected_owner():
                                    lambda owner, record: generated.append((owner, record)))
     coordinator.register_capability("context.summary_journal", open_journal)
     try:
-        await StreamingOrchestrator({"min_delay_between_calls_ms": 0}).execute(
-            "Continue with the saved evidence", context, {"fixture": provider}, {}, coordinator.hooks, coordinator)
-        # Counted after-turn maintenance is asynchronous. Join the test-owned
-        # task rather than assuming foreground completion saved its checkpoint.
-        maintenance = context._maintenance_task
-        if maintenance is not None:
-            await maintenance
+        if entry == "request_getter":
+            # The uncounted rebuild owns the journal-opener contract. Exercise
+            # the real getter separately, never by bypassing strict Loop policy.
+            view = await context.get_messages_for_request(provider=provider)
+        else:
+            await StreamingOrchestrator({"min_delay_between_calls_ms": 0}).execute(
+                "Continue with the saved evidence", context, {"fixture": provider}, {}, coordinator.hooks, coordinator)
+            # Counted after-turn maintenance intentionally does not open that
+            # journal. Join its task before checking the generated checkpoint.
+            maintenance = context._maintenance_task
+            if maintenance is not None:
+                await maintenance
         assert len(generated) == 1
         owner, record = generated[0]
         assert owner is provider
         assert record["identity"] == identity and record["summary"]["text"]
-        assert journals and all(row["provider"] is provider and row["summarizer"] is provider
-                                for row in journals)
+        if entry == "request_getter":
+            assert journals and all(row["provider"] is provider and row["summarizer"] is provider
+                                    for row in journals)
+            assert provider.requests  # Actual summary, not a synthetic callback.
+            assert record["summary"]["text"] in str(view)
+        else:
+            assert journals == []
+            assert len(provider.requests) > 1  # Summary plus foreground response.
+            assert any(request is provider.requests[0] for request, _ in provider.counted)
         assert saved and context.export_checkpoint(identity)["summary"] == record["summary"]
         assert (await context.get_messages())[:len(original)] == original
-        assert len(provider.requests) > 1  # Actual summary calls plus the foreground response.
         assert provider.counted
         assert any(count > 6000 for _, count in provider.counted)
-        assert any(request is provider.requests[0] for request, _ in provider.counted)
     finally:
         await session.cleanup()
 
