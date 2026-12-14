@@ -403,3 +403,81 @@ async def test_consumer_readiness_preserves_host_owned_dispatch_wrapper_and_deni
     with pytest.raises(PermissionError, match="host policy denied"):
         coordinator.get_capability("tools.dispatch").bind()
     assert calls == ["denied"] and loop._tool_calls_this_turn == 0
+
+
+@pytest.mark.parametrize("action", ["inject_context", "ask_user"])
+async def test_non_media_tool_result_survives_post_hook_special_action_when_media_installed(action):
+    coordinator, media = setup()
+
+    class TextTool:
+        name, description = "write_file", "ordinary non-media tool"
+        input_schema = {"type": "object"}
+
+        async def execute(self, arguments):
+            return ToolResult(success=True, output={"file_path": "x.py", "bytes": 42})
+
+    class PostActionHooks(ScriptedHooks):
+        def __init__(self):
+            super().__init__({})
+
+        async def emit(self, event, data=None):
+            if event != "tool:post":
+                return await super().emit(event, data)
+            if action == "inject_context":
+                return HookResult(
+                    action="inject_context",
+                    context_injection="Complexity warning",
+                    ephemeral=True,
+                )
+            return HookResult(action="ask_user", approval_prompt="Review?")
+
+    loop = StreamingOrchestrator({})
+    call = ToolCall(id="call-write", name="write_file", arguments={"file_path": "x.py"})
+    result = await loop._execute_tool_only(
+        call, {"write_file": TextTool()}, PostActionHooks(), "group", coordinator
+    )
+    assert isinstance(result, SettledToolResult)
+    assert result.success is True
+    assert result.metadata == {}
+    assert json.loads(result.content) == {"file_path": "x.py", "bytes": 42}
+    assert media.publications == []
+    if action == "inject_context":
+        assert len(loop._pending_ephemeral_injections) == 1
+        assert loop._pending_ephemeral_injections[0]["content"] == "Complexity warning"
+
+
+@pytest.mark.parametrize("mode", ["no-boundary", "incomplete-boundary"])
+@pytest.mark.parametrize("action", ["inject_context", "ask_user"])
+async def test_unwitnessed_media_result_still_fails_closed_on_special_post_action(mode, action):
+    coordinator, media = setup()
+    if mode == "no-boundary":
+        coordinator.register_capability("session.media.tool_post", None)
+    else:
+        async def incomplete(data, **kwargs):
+            receipt = await fixture_boundary(data, **kwargs)
+            return {**receipt, "complete": False}
+        coordinator.register_capability("session.media.tool_post", incomplete)
+
+    class PostActionHooks(ScriptedHooks):
+        def __init__(self):
+            super().__init__({})
+
+        async def emit(self, event, data=None):
+            if event != "tool:post":
+                return await super().emit(event, data)
+            if action == "inject_context":
+                return HookResult(
+                    action="inject_context",
+                    context_injection="note",
+                    ephemeral=True,
+                )
+            return HookResult(action="ask_user", approval_prompt="Review?")
+
+    loop = StreamingOrchestrator({})
+    call = ToolCall(id="call-img", name="mock_tool", arguments={})
+    result = await loop._execute_tool_only(
+        call, {"mock_tool": Images("image/png")}, PostActionHooks(), "group", coordinator
+    )
+    assert result.content == "null"
+    assert result.metadata == {}
+    assert media.publications[-1][1] == "drop"

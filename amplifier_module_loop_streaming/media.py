@@ -330,8 +330,9 @@ async def stage_result(result, coordinator, call):
 
 async def post_result(hooks, coordinator, call, data, cap, staged):
     try:
+        has_media = bool(staged or _refs(data["result"]))
         boundary = (tool_post_boundary(coordinator)
-                    if cap is not None and (staged or _refs(data["result"])) else None)
+                    if cap is not None and has_media else None)
         if boundary is not None:
             receipt = await _await(boundary(data, hooks=hooks, coordinator=coordinator))
             if (not isinstance(receipt, Mapping) or type(receipt.get("complete")) is not bool
@@ -349,7 +350,7 @@ async def post_result(hooks, coordinator, call, data, cap, staged):
         if coordinator:
             post = await coordinator.process_hook_result(post, "tool:post", call.name)
         return ToolPostResult(post, unwitnessed_result(
-            post, data["result"], media_installed=cap is not None), False)
+            post, data["result"], media_installed=cap is not None and has_media), False)
     except BaseException as error:
         if cap is not None and staged:
             try:
