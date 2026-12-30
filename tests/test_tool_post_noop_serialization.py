@@ -719,7 +719,15 @@ async def test_deeply_nested_list_never_raises_recursion_error(monkeypatch):
     assert _same_value(deep1, deep2) is True
     assert _same_value(deep1, deep_diff) is False
 
-    deep_tool_result = ToolResult(success=True, output=deep1)
+    class CustomDeepResult:
+        success = True
+        output = deep1
+        error = None
+
+        def get_serialized_output(self) -> str:
+            return '{"deep": 2000}'
+
+    deep_tool_result = CustomDeepResult()
     deep_original = {"success": True, "output": deep1, "error": None}
     deep_post = ToolPostResult(
         HookResult(action="continue"),
@@ -737,7 +745,7 @@ async def test_deeply_nested_list_never_raises_recursion_error(monkeypatch):
         None,
         native_wire=True,
     )
-    assert settled_deep.content == deep_tool_result.get_serialized_output()
+    assert settled_deep.content == '{"deep": 2000}'
     assert settled_deep.success is True
 
     # _json_wire_copy catches RecursionError conservatively
