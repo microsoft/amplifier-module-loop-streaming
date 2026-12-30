@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 from decimal import Decimal
 from typing import Any, ClassVar
 
@@ -12,7 +13,17 @@ from amplifier_core import HookRegistry, HookResult, ToolResult
 from amplifier_core.message_models import ToolCall
 
 from amplifier_module_loop_streaming import SettledToolResult, StreamingOrchestrator
-from amplifier_module_loop_streaming.media import NAMESPACE, _same_value
+from amplifier_module_loop_streaming.dispatch import AttributedHooks
+from amplifier_module_loop_streaming.media import (
+    NAMESPACE,
+    ToolPostResult,
+    _is_unchanged_result,
+    _json_wire_copy,
+    _same_value,
+    is_native_hook_registry,
+    safe_deepcopy,
+    settle_result,
+)
 from tests.test_durable_checkpoint import BatchProvider, MockContext
 from tests.test_ephemeral_cache_persist_mode import MockCoordinator, ScriptedHooks
 from tests.test_root_media import Images, fixture_boundary
@@ -63,8 +74,38 @@ def test_same_value_strict_type_and_edge_cases():
     assert _same_value({"a": 1}, {"a": 1.0}) is False
     assert _same_value([1, 2], (1, 2)) is False
     assert _same_value({1: "x"}, {True: "x"}) is False
+    assert _same_value({(True,): 1}, {(1,): 1}) is False
+    assert _same_value({((True, 0), "k"): 1}, {((1, False), "k"): 1}) is False
+    assert _same_value({(True, 1): "a"}, {(True, 1): "a"}) is True
     assert _same_value({"x": float("nan")}, {"x": float("nan")}) is True
     assert _same_value({"x": float("nan")}, {"x": 0.0}) is False
+    assert _same_value({"x": float("inf")}, {"x": float("inf")}) is True
+    assert _same_value({"x": float("inf")}, {"x": float("-inf")}) is False
+
+
+def test_same_value_float_ulp_tolerance():
+    orig = 0.15838287025480557
+    drifted_1ulp = 0.15838287025480555
+    drifted_5ulp = orig + 5 * math.ulp(orig)
+    assert _same_value(orig, drifted_1ulp) is False
+    assert _same_value(orig, drifted_1ulp, float_ulp_tolerance=4) is True
+    assert _same_value(orig, drifted_5ulp, float_ulp_tolerance=4) is False
+    # Concrete types and special floats remain strictly distinguished under tolerance.
+    assert _same_value(1, 1.0, float_ulp_tolerance=4) is False
+    assert _same_value(True, 1, float_ulp_tolerance=4) is False
+    assert _same_value(float("nan"), 0.0, float_ulp_tolerance=4) is False
+    assert _same_value(float("nan"), float("nan"), float_ulp_tolerance=4) is True
+    assert _same_value(float("inf"), float("-inf"), float_ulp_tolerance=4) is False
+    assert _same_value(float("inf"), 1e308, float_ulp_tolerance=4) is False
+
+
+def test_is_native_hook_registry_detection():
+    native = HookRegistry()
+    assert is_native_hook_registry(native) is True
+    assert is_native_hook_registry(AttributedHooks(native, {}, {})) is True
+    assert is_native_hook_registry(DeepCopyPostHooks()) is False
+    assert is_native_hook_registry(ScriptedHooks({})) is False
+    assert is_native_hook_registry(None) is False
 
 
 @pytest.mark.asyncio
@@ -516,4 +557,228 @@ async def test_incomplete_media_boundary_with_real_hook_registry_still_strips_re
     assert settled.metadata == {}
     assert "Image unavailable" in settled.content
     assert media.publications[-1][1] == "drop"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("output", "expected_json"),
+    [
+        ({"elapsed": 0.15838287025480557}, '{"elapsed": 0.15838287025480557}'),
+        ({"mtime": 1798796311.3960745}, '{"mtime": 1798796311.3960745}'),
+    ],
+)
+async def test_noop_real_hook_registry_handles_serde_json_float_ulp_drift(
+    output: dict[str, float], expected_json: str
+):
+    tool_result = ToolResult(success=True, output=output)
+    coordinator = MockCoordinator()
+    hooks = HookRegistry()
+    loop = StreamingOrchestrator({})
+    call = ToolCall(id="call-float-ulp", name="mock_tool", arguments={})
+
+    settled = await loop._execute_tool_only(
+        call, {"mock_tool": StaticTool(tool_result)}, hooks, "group-float", coordinator
+    )
+    assert settled.content == expected_json
+    assert settled.content == tool_result.get_serialized_output()
+    assert "success" not in json.loads(settled.content)
+    assert settled.success is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("label", "base_output", "mutated_output"),
+    [
+        ("decimal-to-str", {"price": Decimal("9.99")}, {"price": "9.99"}),
+        ("tuple-to-list", {"coords": (1, 2)}, {"coords": [1, 2]}),
+        ("key-collision-drop", {1: "gone", "1": "kept"}, {"1": "kept"}),
+        ("float-1ulp-change", {"elapsed": 0.15838287025480557}, {"elapsed": 0.15838287025480555}),
+    ],
+)
+async def test_python_hook_continue_wire_like_conversions_are_treated_as_modified(
+    label: str, base_output: dict[Any, Any], mutated_output: dict[Any, Any]
+):
+    tool_result = ToolResult(success=True, output=base_output)
+    coordinator = MockCoordinator()
+    hooks = DeepCopyPostHooks(
+        mutator=lambda _orig, copied: HookResult(
+            action="continue",
+            data={
+                **copied,
+                "result": {"success": True, "output": mutated_output, "error": None},
+            },
+        )
+    )
+    loop = StreamingOrchestrator({})
+    call = ToolCall(id=f"call-py-{label}", name="mock_tool", arguments={})
+
+    settled = await loop._execute_tool_only(
+        call, {"mock_tool": StaticTool(tool_result)}, hooks, "group-py-wire", coordinator
+    )
+    assert json.loads(settled.content) == {
+        "success": True,
+        "output": mutated_output,
+        "error": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_native_transport_rejects_ambiguous_non_string_dict_key_collision():
+    original = {"success": True, "output": {1: "gone", "1": "kept"}, "error": None}
+    collapsed = {"success": True, "output": {"1": "kept"}, "error": None}
+    assert _json_wire_copy(original) == (False, None)
+    assert _is_unchanged_result(collapsed, original, allow_wire_copy=True) is False
+
+    tool_result = ToolResult(success=True, output={1: "gone", "1": "kept"})
+    coordinator = MockCoordinator()
+    hooks = HookRegistry()
+    loop = StreamingOrchestrator({})
+    call = ToolCall(id="call-key-collision", name="mock_tool", arguments={})
+
+    settled = await loop._execute_tool_only(
+        call, {"mock_tool": StaticTool(tool_result)}, hooks, "group-collision", coordinator
+    )
+    # Must NOT treat the key-collapsed wire copy as unchanged.
+    assert json.loads(settled.content) == collapsed
+
+
+@pytest.mark.asyncio
+async def test_self_referential_list_never_raises_recursion_error():
+    a: list[Any] = []
+    a.append(a)
+    b: list[Any] = []
+    b.append(b)
+    assert _same_value(a, a) is True
+    assert _same_value(a, b) is True
+    assert _same_value(a, [1]) is False
+    assert _json_wire_copy({"output": a}) == (False, None)
+
+    class CustomCyclicResult:
+        def get_serialized_output(self) -> str:
+            return "[cyclic]"
+
+    call = ToolCall(id="call-cycle", name="mock_tool", arguments={})
+    original_cyclic = {"success": True, "output": a, "error": None}
+    # Unchanged cyclic structure with custom serializer settles without RecursionError.
+    post_same = ToolPostResult(
+        HookResult(action="continue"), safe_deepcopy(original_cyclic), False
+    )
+    settled_cyclic = await settle_result(
+        call,
+        CustomCyclicResult(),
+        original_cyclic,
+        original_cyclic,
+        post_same,
+        None,
+        [],
+        None,
+        native_wire=True,
+    )
+    assert settled_cyclic.content == "[cyclic]"
+
+    # Modified cyclic -> non-cyclic settles without RecursionError.
+    post_sanitized = ToolPostResult(
+        HookResult(action="continue"),
+        {"success": True, "output": "sanitized", "error": None},
+        False,
+    )
+    settled_sanitized = await settle_result(
+        call,
+        ToolResult(success=True, output=a),
+        original_cyclic,
+        original_cyclic,
+        post_sanitized,
+        None,
+        [],
+        None,
+        native_wire=True,
+    )
+    assert json.loads(settled_sanitized.content) == {
+        "success": True,
+        "output": "sanitized",
+        "error": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_deeply_nested_list_never_raises_recursion_error(monkeypatch):
+    def make_deep_list(depth: int, leaf: Any = None) -> list[Any]:
+        root: list[Any] = []
+        cur = root
+        for _ in range(depth):
+            nxt: list[Any] = []
+            cur.append(nxt)
+            cur = nxt
+        if leaf is not None:
+            cur.append(leaf)
+        return root
+
+    deep1 = make_deep_list(2000)
+    deep2 = make_deep_list(2000)
+    deep_diff = make_deep_list(2000, leaf=1)
+    assert _same_value(deep1, deep2) is True
+    assert _same_value(deep1, deep_diff) is False
+
+    deep_tool_result = ToolResult(success=True, output=deep1)
+    deep_original = {"success": True, "output": deep1, "error": None}
+    deep_post = ToolPostResult(
+        HookResult(action="continue"),
+        {"success": True, "output": deep2, "error": None},
+        False,
+    )
+    settled_deep = await settle_result(
+        ToolCall(id="call-deep", name="mock_tool", arguments={}),
+        deep_tool_result,
+        deep_original,
+        deep_original,
+        deep_post,
+        None,
+        [],
+        None,
+        native_wire=True,
+    )
+    assert settled_deep.content == deep_tool_result.get_serialized_output()
+    assert settled_deep.success is True
+
+    # _json_wire_copy catches RecursionError conservatively
+    def raise_recursion(*args, **kwargs):
+        raise RecursionError("too deep")
+
+    monkeypatch.setattr(json, "dumps", raise_recursion)
+    assert _json_wire_copy({"a": 1}) == (False, None)
+
+
+@pytest.mark.asyncio
+async def test_post_strip_baseline_uses_received_value_not_wire_copy():
+    # Received value has 1-ULP float drift from native transport AND an unstripped
+    # media ref that without_images removes because cap is None.
+    original = {
+        "success": True,
+        "output": {"elapsed": 0.15838287025480557, NAMESPACE: {"refs": [{"id": "r1"}]}},
+        "error": None,
+    }
+    received = {
+        "success": True,
+        "output": {"elapsed": 0.15838287025480555, NAMESPACE: {"refs": [{"id": "r1"}]}},
+        "error": None,
+    }
+    tool_result = ToolResult(
+        success=True,
+        output={"elapsed": 0.15838287025480557, NAMESPACE: {"refs": [{"id": "r1"}]}},
+    )
+    settled = await settle_result(
+        ToolCall(id="call-strip-float", name="mock_tool", arguments={}),
+        tool_result,
+        original,
+        original,
+        ToolPostResult(HookResult(action="continue"), received, False),
+        None,
+        [],
+        None,
+        native_wire=True,
+    )
+    # Refs were stripped by without_images, so get_serialized_output() must NOT be used.
+    assert NAMESPACE not in settled.content
+    assert "Image unavailable" in settled.content
+
 

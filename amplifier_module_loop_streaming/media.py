@@ -17,11 +17,95 @@ from typing import Any
 
 from amplifier_core import HookResult, ToolResult
 
+try:
+    from amplifier_core._engine import RustHookRegistry as _RUST_HOOK_REGISTRY
+except ImportError:
+    try:
+        from amplifier_core import RustHookRegistry as _RUST_HOOK_REGISTRY
+    except ImportError:
+        _RUST_HOOK_REGISTRY = None
+
 NAMESPACE = "experimental.media.v1"
+_IMMUTABLE_ATOMS = (type(None), bool, int, float, str, bytes, Decimal)
+_WIRE_FLOAT_ULP_TOLERANCE = 4
 UNAVAILABLE = (
     "[Image unavailable to this session: compatible media handling is not "
     "installed; no pixels were sent.]"
 )
+
+
+def is_native_hook_registry(hooks: Any) -> bool:
+    """Return True only when hooks uses Amplifier Core's native Rust JSON transport."""
+    if _RUST_HOOK_REGISTRY is None:
+        return False
+    seen: set[int] = set()
+    current = hooks
+    while current is not None and id(current) not in seen:
+        if isinstance(current, _RUST_HOOK_REGISTRY):
+            return True
+        seen.add(id(current))
+        cur_type = type(current)
+        if (
+            cur_type.__module__ == "amplifier_module_loop_streaming.dispatch"
+            and cur_type.__name__ == "AttributedHooks"
+        ):
+            current = getattr(current, "hooks", None)
+            continue
+        break
+    return False
+
+
+def safe_deepcopy(value: Any) -> Any:
+    """Iterative deepcopy for dict/list/tuple containers; avoids RecursionError on deep nesting."""
+    memo: dict[int, Any] = {}
+    pending: list[tuple[Any, Any]] = []
+
+    def copy_ref(obj: Any) -> Any:
+        obj_type = type(obj)
+        if obj_type in _IMMUTABLE_ATOMS:
+            return obj
+        obj_id = id(obj)
+        if obj_id in memo:
+            return memo[obj_id]
+        if obj_type is list:
+            clone: list[Any] = []
+            memo[obj_id] = clone
+            pending.append((obj, clone))
+            return clone
+        if obj_type is dict:
+            clone_dict: dict[Any, Any] = {}
+            memo[obj_id] = clone_dict
+            pending.append((obj, clone_dict))
+            return clone_dict
+        if obj_type is tuple:
+            tuple_stack: list[tuple[tuple[Any, ...], bool]] = [(obj, False)]
+            while tuple_stack:
+                cur, ready = tuple_stack.pop()
+                cur_id = id(cur)
+                if cur_id in memo:
+                    continue
+                if ready:
+                    memo[cur_id] = tuple(copy_ref(item) for item in cur)
+                    continue
+                tuple_stack.append((cur, True))
+                for item in cur:
+                    if type(item) is tuple and id(item) not in memo:
+                        tuple_stack.append((item, False))
+            return memo[obj_id]
+        try:
+            return deepcopy(obj, memo)
+        except RecursionError:
+            return obj
+
+    root = copy_ref(value)
+    while pending:
+        src, dst = pending.pop()
+        if type(src) is list:
+            dst.extend(copy_ref(item) for item in src)
+        else:
+            for k, v in src.items():
+                dst[copy_ref(k)] = copy_ref(v)
+    return root
 
 
 @dataclass
@@ -277,7 +361,7 @@ def without_images(value, *, strip_refs=False):
     """Sanitize known canonical positions, never recursively parse text."""
     if not isinstance(value, Mapping):
         return value
-    value = deepcopy(dict(value))
+    value = safe_deepcopy(value if type(value) is dict else dict(value))
     unavailable = False
     if isinstance(value.get("content"), list):
         content = []
@@ -312,7 +396,7 @@ async def stage_result(result, coordinator, call):
         if isinstance(result, ToolResult):
             data = result.model_dump()
             safe = without_images(data, strip_refs=True)
-            if safe != data:
+            if not _same_value(safe, data):
                 result = ToolResult.model_validate(safe)
         return result, None, []
     try:
@@ -364,35 +448,136 @@ async def post_result(hooks, coordinator, call, data, cap, staged):
         raise
 
 
-def _same_value(left: Any, right: Any) -> bool:
-    """Strict structural equality preserving concrete types (e.g. bool vs int)."""
-    if type(left) is not type(right):
-        return False
-    if isinstance(left, float):
-        if math.isnan(left) and math.isnan(right):
-            return True
-        return left == right
-    if isinstance(left, dict):
-        if len(left) != len(right):
-            return False
-        if all(type(k) is str for k in left) and all(type(k) is str for k in right):
-            return all(
-                key in right and _same_value(left_val, right[key])
-                for key, left_val in left.items()
+def _typed_key(key: Any) -> Any:
+    """Recursively tag dict keys with concrete types (including nested tuples)."""
+    if not isinstance(key, tuple):
+        return (type(key), key)
+    stack: list[tuple[tuple[Any, ...], bool]] = [(key, False)]
+    results: dict[int, Any] = {}
+    while stack:
+        current, ready = stack.pop()
+        cur_id = id(current)
+        if cur_id in results:
+            continue
+        if ready:
+            results[cur_id] = (
+                type(current),
+                tuple(
+                    results[id(item)] if isinstance(item, tuple) else (type(item), item)
+                    for item in current
+                ),
             )
-        right_by_typed_key = {(type(k), k): v for k, v in right.items()}
-        if len(right_by_typed_key) != len(left):
+            continue
+        stack.append((current, True))
+        for item in current:
+            if isinstance(item, tuple) and id(item) not in results:
+                stack.append((item, False))
+    return results[id(key)]
+
+
+def _same_float(left: float, right: float, ulp_tolerance: int) -> bool:
+    if math.isnan(left) or math.isnan(right):
+        return math.isnan(left) and math.isnan(right)
+    if left == right:
+        return True
+    if ulp_tolerance > 0 and math.isfinite(left) and math.isfinite(right):
+        return abs(left - right) <= ulp_tolerance * math.ulp(max(abs(left), abs(right)))
+    return False
+
+
+def _same_value(left: Any, right: Any, *, float_ulp_tolerance: int = 0) -> bool:
+    """Iterative strict structural equality preserving concrete types (e.g. bool vs int)."""
+    stack: list[tuple[Any, Any]] = [(left, right)]
+    seen_pairs: set[tuple[int, int]] = set()
+    while stack:
+        a, b = stack.pop()
+        if type(a) is not type(b):
             return False
-        return all(
-            (type(key), key) in right_by_typed_key
-            and _same_value(left_val, right_by_typed_key[(type(key), key)])
-            for key, left_val in left.items()
-        )
-    if isinstance(left, (list, tuple)):
-        return len(left) == len(right) and all(
-            _same_value(a, b) for a, b in zip(left, right, strict=True)
-        )
-    return left == right
+        if isinstance(a, float):
+            if not _same_float(a, b, float_ulp_tolerance):
+                return False
+            continue
+        if isinstance(a, dict):
+            pair = (id(a), id(b))
+            if pair in seen_pairs:
+                continue
+            seen_pairs.add(pair)
+            if len(a) != len(b):
+                return False
+            if all(type(k) is str for k in a) and all(type(k) is str for k in b):
+                for key, a_val in a.items():
+                    if key not in b:
+                        return False
+                    stack.append((a_val, b[key]))
+                continue
+            b_by_typed_key = {_typed_key(k): v for k, v in b.items()}
+            if len(b_by_typed_key) != len(a):
+                return False
+            for key, a_val in a.items():
+                tk = _typed_key(key)
+                if tk not in b_by_typed_key:
+                    return False
+                stack.append((a_val, b_by_typed_key[tk]))
+            continue
+        if isinstance(a, (list, tuple)):
+            pair = (id(a), id(b))
+            if pair in seen_pairs:
+                continue
+            seen_pairs.add(pair)
+            if len(a) != len(b):
+                return False
+            stack.extend(zip(a, b, strict=True))
+            continue
+        try:
+            equal = a == b
+        except RecursionError:
+            return False
+        if not equal:
+            return False
+    return True
+
+
+def _has_non_string_dict_keys_or_cycle(root: Any) -> bool:
+    """Iteratively reject cycles and dicts with non-str keys (whose stringification can collide)."""
+    active: set[int] = set()
+    validated: set[int] = set()
+    stack: list[tuple[Any, bool]] = [(root, False)]
+    while stack:
+        node, exiting = stack.pop()
+        if isinstance(node, dict):
+            node_id = id(node)
+            if exiting:
+                active.discard(node_id)
+                validated.add(node_id)
+                continue
+            if node_id in validated:
+                continue
+            if node_id in active:
+                return True
+            for key in node:
+                if type(key) is not str:
+                    return True
+            active.add(node_id)
+            stack.append((node, True))
+            for val in node.values():
+                if isinstance(val, (dict, list, tuple)):
+                    stack.append((val, False))
+        elif isinstance(node, (list, tuple)):
+            node_id = id(node)
+            if exiting:
+                active.discard(node_id)
+                validated.add(node_id)
+                continue
+            if node_id in validated:
+                continue
+            if node_id in active:
+                return True
+            active.add(node_id)
+            stack.append((node, True))
+            for item in node:
+                if isinstance(item, (dict, list, tuple)):
+                    stack.append((item, False))
+    return False
 
 
 def _json_wire_default(value: Any) -> Any:
@@ -403,33 +588,51 @@ def _json_wire_default(value: Any) -> Any:
 
 def _json_wire_copy(value: Any) -> tuple[bool, Any]:
     """Return the JSON-roundtripped wire shape matching ToolResult serialization."""
+    if _has_non_string_dict_keys_or_cycle(value):
+        return False, None
     try:
         return True, json.loads(
             json.dumps(value, default=_json_wire_default, allow_nan=False)
         )
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return False, None
 
 
-def _unchanged_baseline(
+def _is_unchanged_result(
     value: Any, original: Any, *, allow_wire_copy: bool
-) -> tuple[bool, Any]:
+) -> bool:
     if _same_value(value, original):
-        return True, original
+        return True
     if allow_wire_copy:
         ok, wire = _json_wire_copy(original)
-        if ok and _same_value(value, wire):
-            return True, wire
-    return False, original
+        if ok and _same_value(
+            value, wire, float_ulp_tolerance=_WIRE_FLOAT_ULP_TOLERANCE
+        ):
+            return True
+    return False
 
 
-async def settle_result(call, result, current, original, post, cap, staged, coordinator):
+async def settle_result(
+    call,
+    result,
+    current,
+    original,
+    post,
+    cap,
+    staged,
+    coordinator,
+    *,
+    native_wire: bool = False,
+):
     del current  # Native Core hook transport returns copies; compare structurally.
     value = post.result
     action = getattr(post.hook_result, "action", None)
-    unchanged_text, baseline = _unchanged_baseline(
-        value, original, allow_wire_copy=action != "modify"
+    unchanged_text = _is_unchanged_result(
+        value,
+        original,
+        allow_wire_copy=native_wire and action != "modify",
     )
+    baseline = value
     value = without_images(value, strip_refs=cap is None or not post.complete)
     refs = _refs(value)
     metadata = {}
@@ -456,5 +659,11 @@ async def settle_result(call, result, current, original, post, cap, staged, coor
     else:
         content = str(value)
     success = value.get("success") if isinstance(value, Mapping) else None
-    return SettledToolResult(call.id, call.name, content, metadata, deepcopy(value),
-                             success if isinstance(success, bool) else None)
+    return SettledToolResult(
+        call.id,
+        call.name,
+        content,
+        metadata,
+        safe_deepcopy(value),
+        success if isinstance(success, bool) else None,
+    )
