@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any
 
 from amplifier_core import HookResult, ToolResult
@@ -362,9 +364,72 @@ async def post_result(hooks, coordinator, call, data, cap, staged):
         raise
 
 
+def _same_value(left: Any, right: Any) -> bool:
+    """Strict structural equality preserving concrete types (e.g. bool vs int)."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, float):
+        if math.isnan(left) and math.isnan(right):
+            return True
+        return left == right
+    if isinstance(left, dict):
+        if len(left) != len(right):
+            return False
+        if all(type(k) is str for k in left) and all(type(k) is str for k in right):
+            return all(
+                key in right and _same_value(left_val, right[key])
+                for key, left_val in left.items()
+            )
+        right_by_typed_key = {(type(k), k): v for k, v in right.items()}
+        if len(right_by_typed_key) != len(left):
+            return False
+        return all(
+            (type(key), key) in right_by_typed_key
+            and _same_value(left_val, right_by_typed_key[(type(key), key)])
+            for key, left_val in left.items()
+        )
+    if isinstance(left, (list, tuple)):
+        return len(left) == len(right) and all(
+            _same_value(a, b) for a, b in zip(left, right, strict=True)
+        )
+    return left == right
+
+
+def _json_wire_default(value: Any) -> Any:
+    if isinstance(value, Decimal):
+        return str(value)
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+def _json_wire_copy(value: Any) -> tuple[bool, Any]:
+    """Return the JSON-roundtripped wire shape matching ToolResult serialization."""
+    try:
+        return True, json.loads(
+            json.dumps(value, default=_json_wire_default, allow_nan=False)
+        )
+    except (TypeError, ValueError):
+        return False, None
+
+
+def _unchanged_baseline(
+    value: Any, original: Any, *, allow_wire_copy: bool
+) -> tuple[bool, Any]:
+    if _same_value(value, original):
+        return True, original
+    if allow_wire_copy:
+        ok, wire = _json_wire_copy(original)
+        if ok and _same_value(value, wire):
+            return True, wire
+    return False, original
+
+
 async def settle_result(call, result, current, original, post, cap, staged, coordinator):
+    del current  # Native Core hook transport returns copies; compare structurally.
     value = post.result
-    unchanged_text = value is current and value == original
+    action = getattr(post.hook_result, "action", None)
+    unchanged_text, baseline = _unchanged_baseline(
+        value, original, allow_wire_copy=action != "modify"
+    )
     value = without_images(value, strip_refs=cap is None or not post.complete)
     refs = _refs(value)
     metadata = {}
@@ -380,7 +445,11 @@ async def settle_result(call, result, current, original, post, cap, staged, coor
                 await _await(cap.publish(staged, origin=origin, disposition="drop"))
         except Exception:
             raise RuntimeError("Media publication refused; tool effects were not rolled back") from None
-    if unchanged_text and value == original:
+    if (
+        unchanged_text
+        and _same_value(value, baseline)
+        and hasattr(result, "get_serialized_output")
+    ):
         content = result.get_serialized_output()
     elif isinstance(value, (dict, list)) or value is None:
         content = json.dumps(value)
