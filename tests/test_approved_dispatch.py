@@ -117,7 +117,7 @@ async def call_client(environment, client=None):
             "group",
             coordinator,
         )
-    return json.loads(result)["output"], client
+    return json.loads(result), client
 
 
 async def test_nested_uses_standard_hooks_once_and_keeps_identity(environment):
@@ -270,7 +270,7 @@ async def test_current_call_crosses_real_approval_bridge_and_stays_parallel(envi
     assert {entry.call_id for entry in approvals} == {"first", "second"}
     assert approvals[0].identity is not approvals[1].identity
     assert sorted(events) == ["first", "second"] and echo.calls == 2
-    assert {json.loads(row[2])["output"]["value"] for row in results} == {1, 2}
+    assert {json.loads(row[2])["value"] for row in results} == {1, 2}
     assert dispatch.current_call(coordinator) is None
 
 
@@ -618,7 +618,7 @@ async def test_ordinary_tool_is_invoked_exactly_once(environment):
             None,
             coordinator,
         )
-    assert json.loads(result[2])["output"] == {"value": 42}
+    assert json.loads(result[2]) == {"value": 42}
     assert echo.calls == 1
 
 
@@ -777,7 +777,7 @@ async def test_portable_registration_requires_no_orchestrator_configuration(
             "ui",
             coordinator,
         )
-    assert json.loads(raw)["output"]["status"] == "completed" and echo.calls == 1
+    assert json.loads(raw)["status"] == "completed" and echo.calls == 1
     assert client.lease.tools == ("read",)
     loop.config["programmatic_dispatch"] = False
     client.lease = None
@@ -1234,7 +1234,7 @@ async def test_resumed_batch_keeps_mounted_tool_lock(environment, second_kind, a
             settled=[{"continuation": first}, {"continuation": second}])
     rows = [row for row in await coordinator.get("context").get_messages()
             if row.get("role") == "tool"]
-    values = [json.loads(row["content"])["output"]["value"] for row in rows]
+    values = [json.loads(row["content"])["value"] for row in rows]
     observed = {"peak": tool.peak, "resumed": tool.resumed, "executed": tool.executed,
                 "call_ids": [row["tool_call_id"] for row in rows], "values": values}
     record_property("execution_counters", json.dumps(observed, sort_keys=True))

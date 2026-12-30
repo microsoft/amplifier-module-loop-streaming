@@ -153,7 +153,7 @@ async def test_public_resume_observes_sibling_after_unexpected_dispatch_error(en
         rows = [row for row in await args[0].get_messages() if row.get("role") == "tool"]
         assert [row["tool_call_id"] for row in rows] == ["original-first", "original-second"]
         known, unknown = [json.loads(row["content"]) for row in rows]
-        assert known["success"] is True and known["output"] == {"known_result": "first"}
+        assert known == {"known_result": "first"}
         assert unknown["success"] is False and unknown["output"]["status"] == "unknown"
         assert unknown["output"]["retryable"] is False
         assert first.finished and first.resume_calls == 1 and second.resume_calls == 0

@@ -48,6 +48,7 @@ from ._text_estimate import estimate_messages
 from ._request_refit import RefitProvider
 from .media import (SettledToolResult, stage_result, settle_result, text_only_messages,
                     checkpoint_settled_results, initialize_media_consumer,
+                    is_native_hook_registry, safe_deepcopy,
                     validate_prepared_media,
                     capability as media_capability, post_result as media_post_result)
 from .steering import SteeringQueue
@@ -7510,7 +7511,7 @@ class StreamingOrchestrator:
             result_data = (
                 result.model_dump() if hasattr(result, "model_dump") else str(result)
             )
-            original_result_data = deepcopy(result_data)
+            original_result_data = safe_deepcopy(result_data)
 
             # Post-tool hook
             post_state = await media_post_result(
@@ -7545,6 +7546,7 @@ class StreamingOrchestrator:
             return await settle_result(
                 tool_call, result, result_data, original_result_data, post_state,
                 media_cap, staged_refs, coordinator,
+                native_wire=is_native_hook_registry(hooks),
             )
 
         except Exception as e:
@@ -7664,7 +7666,7 @@ class StreamingOrchestrator:
             result_data = (
                 result.model_dump() if hasattr(result, "model_dump") else str(result)
             )
-            original_result_data = deepcopy(result_data)
+            original_result_data = safe_deepcopy(result_data)
 
             # Post-tool hook
             post_state = await media_post_result(
@@ -7698,6 +7700,7 @@ class StreamingOrchestrator:
             settled = await settle_result(
                 tool_call, result, result_data, original_result_data, post_state,
                 media_cap, staged_refs, coordinator,
+                native_wire=is_native_hook_registry(hooks),
             )
             await context.add_message(settled.message())
             response_added = True
